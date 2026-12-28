@@ -65,18 +65,29 @@ def get_image_and_prompt():
         data = request.get_json(silent=True) or {}
         prompt = data.get("prompt", "")
         model = data.get("model") or DEFAULT_MODEL
+        gc = data.get("generationConfig")
+        gc = gc if isinstance(gc, dict) else None
         b64 = data.get("image", "")
         if b64:
             if isinstance(b64, str) and b64.startswith("data:"):
                 b64 = b64.split(",", 1)[1]
-            return base64.b64decode(b64), prompt, model
-        return None, prompt, model
+            return base64.b64decode(b64), prompt, model, gc
+        return None, prompt, model, gc
     f = request.files.get("image")
     prompt = request.form.get("prompt", "")
     model = request.form.get("model") or DEFAULT_MODEL
+    gc = None
+    raw_gc = request.form.get("generationConfig")
+    if raw_gc:
+        try:
+            import json as _json
+            v = _json.loads(raw_gc)
+            gc = v if isinstance(v, dict) else None
+        except Exception:
+            gc = None
     if f:
-        return f.read(), prompt, model
-    return None, prompt, model
+        return f.read(), prompt, model, gc
+    return None, prompt, model, gc
 
 
 @app.route("/translate", methods=["POST", "OPTIONS"])
@@ -87,7 +98,7 @@ def translate():
         return jsonify({"error": "token galat hai"}), 403
     if not API_KEY:
         return jsonify({"error": "Server par GEMINI_API_KEY set nahi hai"}), 500
-    img_bytes, prompt, model = get_image_and_prompt()
+    img_bytes, prompt, model, gc = get_image_and_prompt()
     if not img_bytes:
         return jsonify({"error": "image nahi mili"}), 400
     if not prompt:
@@ -107,6 +118,8 @@ def translate():
             }
         ]
     }
+    if gc:
+        payload["generationConfig"] = gc
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
         + model
