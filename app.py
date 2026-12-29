@@ -1,0 +1,465 @@
+"""Manga Worker — manga page image lo, Gemini ko bhejo, JSON jawab wapas do.
+
+Tool (HTML) is server ko /translate par POST karega:
+  - JSON body: {"image": "<base64 ya data-url>", "prompt": "...", "model": "..."}
+  - ya multipart: file field "image" + text field "prompt"
+Jawab: Gemini ka asal JSON (candidates...) bilkul waisa hi, taaki tool ka parseAI seedha chal jaye.
+
+API key sirf server par (environment variable GEMINI_API_KEY) rehti hai — code me kabhi nahi.
+"""
+import base64
+import io
+import json
+import os
+
+import requests
+from flask import Flask, Response, jsonify, request
+from PIL import Image, ImageDraw, ImageFont
+
+app = Flask(__name__)
+
+API_KEY = os.environ.get("GEMINI_API_KEY", "")
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+WORKER_TOKEN = os.environ.get("WORKER_TOKEN", "")  # optional: agar set hai to tool ko header bhejna hoga
+MAX_DIM = 2100  # sabse lambi side itne pixel se zyada nahi (tool ke markedCanvas jaisa size)
+
+
+@app.after_request
+def cors(resp):
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Worker-Token"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return resp
+
+
+@app.route("/", methods=["GET"])
+def home():
+    return "Manga Worker chal raha hai. Test ke liye /ping kholo."
+
+
+@app.route("/ping", methods=["GET"])
+def ping():
+    return jsonify({"ok": True, "service": "manga-worker"})
+
+
+def token_ok():
+    if WORKER_TOKEN and request.headers.get("X-Worker-Token") != WORKER_TOKEN:
+        return False
+    return True
+
+
+def prepare_image(img_bytes):
+    """Image kholo, RGB karo, bahut badi ho to 2100px tak chhoti karo, JPEG base64 banao."""
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = im.size
+    m = max(w, h)
+    if m > MAX_DIM:
+        s = MAX_DIM / m
+        im = im.resize((max(1, round(w * s)), max(1, round(h * s))))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def get_image_and_prompt():
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        prompt = data.get("prompt", "")
+        model = data.get("model") or DEFAULT_MODEL
+        gc = data.get("generationConfig")
+        gc = gc if isinstance(gc, dict) else None
+        b64 = data.get("image", "")
+        if b64:
+            if isinstance(b64, str) and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            return base64.b64decode(b64), prompt, model, gc
+        return None, prompt, model, gc
+    f = request.files.get("image")
+    prompt = request.form.get("prompt", "")
+    model = request.form.get("model") or DEFAULT_MODEL
+    gc = None
+    raw_gc = request.form.get("generationConfig")
+    if raw_gc:
+        try:
+            import json as _json
+            v = _json.loads(raw_gc)
+            gc = v if isinstance(v, dict) else None
+        except Exception:
+            gc = None
+    if f:
+        return f.read(), prompt, model, gc
+    return None, prompt, model, gc
+
+
+@app.route("/translate", methods=["POST", "OPTIONS"])
+def translate():
+    if request.method == "OPTIONS":
+        return Response(status=204)
+    if not token_ok():
+        return jsonify({"error": "token galat hai"}), 403
+    if not API_KEY:
+        return jsonify({"error": "Server par GEMINI_API_KEY set nahi hai"}), 500
+    img_bytes, prompt, model, gc = get_image_and_prompt()
+    if not img_bytes:
+        return jsonify({"error": "image nahi mili"}), 400
+    if not prompt:
+        return jsonify({"error": "prompt nahi mila"}), 400
+    try:
+        b64 = prepare_image(img_bytes)
+    except Exception as e:
+        return jsonify({"error": "image kharab hai: " + str(e)[:120]}), 400
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": b64}},
+                ]
+            }
+        ]
+    }
+    if gc:
+        payload["generationConfig"] = gc
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + model
+        + ":generateContent"
+    )
+    try:
+        r = requests.post(
+            url,
+            json=payload,
+            headers={"x-goog-api-key": API_KEY, "Content-Type": "application/json"},
+            timeout=240,
+        )
+    except Exception as e:
+        return jsonify({"error": "Gemini ko call nahi hua: " + str(e)[:160]}), 502
+    # Gemini ka jawab bilkul waisa hi aage bhej do (status code bhi wahi)
+    return Response(r.text, status=r.status_code, content_type="application/json")
+
+
+# ============================================================
+# 🖥 /render — Gemini APP wale JSON se final photo banao (koi AI call nahi)
+# Tool photo + JSON bhejta hai, server original text chhupata hai
+# (bg colors ke hisaab se) aur translated text sahi jagah lagata hai.
+# ============================================================
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+FONTS = {
+    "patrick": "PatrickHand-Regular.ttf",
+    "bangers": "Bangers-Regular.ttf",
+    "comic": "ComicNeue-Bold.ttf",
+}
+_font_cache = {}
+
+
+def load_font(name, size):
+    name = (name or "patrick").lower()
+    fn = FONTS.get(name, FONTS["patrick"])
+    size = max(7, int(size))
+    key = (fn, size)
+    if key not in _font_cache:
+        try:
+            _font_cache[key] = ImageFont.truetype(os.path.join(FONT_DIR, fn), size)
+        except Exception:
+            _font_cache[key] = ImageFont.load_default()
+    return _font_cache[key]
+
+
+def hexcol(v, default=(0, 0, 0)):
+    if isinstance(v, (list, tuple)) and len(v) >= 3:
+        try:
+            return tuple(max(0, min(255, int(x))) for x in v[:3])
+        except Exception:
+            return default
+    if isinstance(v, str):
+        t = v.strip().lstrip("#")
+        if len(t) == 6:
+            try:
+                return tuple(int(t[i:i + 2], 16) for i in (0, 2, 4))
+            except Exception:
+                return default
+    return default
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def box_px(box, W, H, yfirst=False):
+    """[xmin,ymin,xmax,ymax] 0-1000 -> pixel rect. yfirst=True matlab box_2d [ymin,xmin,ymax,xmax]."""
+    try:
+        a, b, c, d = [float(x) for x in box[:4]]
+    except Exception:
+        return None
+    if yfirst:
+        ymin, xmin, ymax, xmax = a, b, c, d
+    else:
+        xmin, ymin, xmax, ymax = a, b, c, d
+    x1 = _clamp(xmin / 1000 * W, 0, W)
+    x2 = _clamp(xmax / 1000 * W, 0, W)
+    y1 = _clamp(ymin / 1000 * H, 0, H)
+    y2 = _clamp(ymax / 1000 * H, 0, H)
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    return (x1, y1, x2, y2)
+
+
+def shrink_poly(poly, W, H, frac=0.08):
+    """AI ka polygon approx hota hai — centroid ki taraf thoda sikud kar andar rakho taaki bubble outline bachi rahe."""
+    pts = []
+    for pt in poly:
+        try:
+            pts.append((float(pt[0]) / 1000 * W, float(pt[1]) / 1000 * H))
+        except Exception:
+            continue
+    if len(pts) < 3:
+        return None
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    return [(x + (cx - x) * frac, y + (cy - y) * frac) for x, y in pts]
+
+
+def wrap_lines(text, font, maxw, draw):
+    lines = []
+    for para in str(text).split("\n"):
+        words = para.split()
+        cur = ""
+        for wd in words:
+            while wd and draw.textlength(wd, font=font) > maxw and len(wd) > 1:
+                k = 1
+                while k < len(wd) and draw.textlength(wd[:k + 1], font=font) <= maxw:
+                    k += 1
+                lines.append(wd[:k])
+                wd = wd[k:]
+            if not wd:
+                continue
+            t = (cur + " " + wd).strip()
+            if not cur or draw.textlength(t, font=font) <= maxw:
+                cur = t
+            else:
+                lines.append(cur)
+                cur = wd
+        if cur:
+            lines.append(cur)
+    return lines or [""]
+
+
+def fit_text(draw, text, boxw, boxh, fontname, scale=1.0):
+    size = max(8, int(min(boxh * 0.95, boxw * 0.5) * scale))
+    best = None
+    while size >= 7:
+        f = load_font(fontname, size)
+        lines = wrap_lines(text, f, boxw, draw)
+        lh = size * 1.28
+        if lh * len(lines) <= boxh:
+            return f, lines, lh
+        best = (f, lines, lh)
+        size -= max(1, size // 12)
+    return best or (load_font(fontname, 8), [str(text)], 10)
+
+
+def prep_item(it, W, H):
+    if not isinstance(it, dict):
+        return None
+    kind = str(it.get("kind", "dialogue")).lower()
+    if kind in ("sfx", "sound", "none"):
+        return None
+    text = str(it.get("text", "") or "").strip()
+    if not text:
+        return None
+    box = it.get("box")
+    yfirst = False
+    if not box:
+        box = it.get("box_2d")
+        yfirst = True
+    if not box or len(box) < 4:
+        return None
+    r = box_px(box, W, H, yfirst)
+    if not r:
+        return None
+    x1, y1, x2, y2 = r
+    if x2 - x1 < 6 or y2 - y1 < 6:
+        return None
+    bg = it.get("bg") if isinstance(it.get("bg"), dict) else {}
+    mode = str(bg.get("mode", "fill")).lower()
+    if mode not in ("fill", "flat", "words", "none"):
+        mode = "fill"
+    color = hexcol(bg.get("color"), (255, 255, 255))
+    pts = None
+    poly = it.get("polygon")
+    if isinstance(poly, list) and len(poly) >= 3:
+        pts = shrink_poly(poly, W, H)
+    return {
+        "it": it, "text": text, "kind": kind, "rect": r, "mode": mode,
+        "color": color, "pts": pts, "bg": bg,
+        "shape": str(it.get("shape", "")).lower(),
+    }
+
+
+def render_items(im, items, fontname="patrick", scale=1.0):
+    W, H = im.size
+    dr = ImageDraw.Draw(im)
+    prepped = []
+    for it in items or []:
+        pr = prep_item(it, W, H)
+        if pr:
+            prepped.append(pr)
+    # ---- pehle original text chhupao ----
+    for pr in prepped:
+        x1, y1, x2, y2 = pr["rect"]
+        bw, bh = x2 - x1, y2 - y1
+        mode, color, pts = pr["mode"], pr["color"], pr["pts"]
+        if mode == "fill":
+            if pts:
+                dr.polygon(pts, fill=color)
+            else:
+                ix, iy = max(2.0, bw * 0.01), max(2.0, bh * 0.01)
+                dr.rectangle([x1 + ix, y1 + iy, x2 - ix, y2 - iy], fill=color)
+        elif mode == "flat":
+            if pts:
+                dr.polygon(pts, fill=color)
+            else:
+                dr.rectangle([x1, y1, x2, y2], fill=color)
+        elif mode == "words":
+            words = pr["bg"].get("words") or []
+            done = False
+            for wd in words:
+                if not isinstance(wd, dict):
+                    continue
+                wb = wd.get("box") or wd.get("box_2d")
+                if not wb or len(wb) < 4:
+                    continue
+                wr = box_px(wb, W, H, yfirst=("box" not in wd and "box_2d" in wd))
+                if not wr:
+                    continue
+                wx1, wy1, wx2, wy2 = wr
+                pad_x = max(2.0, (wx2 - wx1) * 0.07)
+                pad_y = max(2.0, (wy2 - wy1) * 0.18)
+                dr.rectangle(
+                    [wx1 - pad_x, wy1 - pad_y, wx2 + pad_x, wy2 + pad_y],
+                    fill=hexcol(wd.get("color"), color),
+                )
+                done = True
+            if not done:
+                dr.rectangle([x1, y1, x2, y2], fill=color)
+    # ---- phir translated text lagao ----
+    for pr in prepped:
+        x1, y1, x2, y2 = pr["rect"]
+        bw, bh = x2 - x1, y2 - y1
+        if pr["pts"] and pr["mode"] in ("fill", "flat"):
+            ix, iy = bw * 0.20, bh * 0.24
+        elif pr["mode"] == "words":
+            ix, iy = bw * 0.04, bh * 0.08
+        else:
+            ix, iy = bw * 0.08, bh * 0.14
+        tx1, ty1, tx2, ty2 = x1 + ix, y1 + iy, x2 - ix, y2 - iy
+        if tx2 - tx1 < 8 or ty2 - ty1 < 8:
+            tx1, ty1, tx2, ty2 = x1, y1, x2, y2
+        f, lines, lh = fit_text(dr, pr["text"], tx2 - tx1, ty2 - ty1, fontname, scale)
+        raw_tc = pr["it"].get("text_color") or pr["it"].get("textColor")
+        if raw_tc:
+            tcol = hexcol(raw_tc, (0, 0, 0))
+        elif pr["mode"] == "words":
+            tcol = (0, 0, 0)
+        else:
+            c = pr["color"]
+            lum = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255
+            tcol = (0, 0, 0) if lum > 0.55 else (255, 255, 255)
+        total_h = lh * len(lines)
+        cy = ty1 + max(0.0, ((ty2 - ty1) - total_h) / 2)
+        for ln in lines:
+            w = dr.textlength(ln, font=f)
+            dr.text(((tx1 + tx2) / 2 - w / 2, cy), ln, font=f, fill=tcol)
+            cy += lh
+    return im
+
+
+def get_render_input():
+    items = None
+    fontname = "patrick"
+    scale = 1.0
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        fontname = str(data.get("font") or "patrick")
+        try:
+            scale = float(data.get("scale") or 1.0)
+        except Exception:
+            scale = 1.0
+        items = data.get("items")
+        if items is None and data.get("json") is not None:
+            try:
+                d = json.loads(data["json"]) if isinstance(data["json"], str) else data["json"]
+                items = d.get("items") or d.get("lines") or d if isinstance(d, (list, dict)) else None
+                if isinstance(items, dict):
+                    items = items.get("items") or items.get("lines")
+            except Exception:
+                items = None
+        b64 = data.get("image", "")
+        if b64:
+            if isinstance(b64, str) and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            return base64.b64decode(b64), items, fontname, scale
+        return None, items, fontname, scale
+    f = request.files.get("image")
+    fontname = str(request.form.get("font") or "patrick")
+    try:
+        scale = float(request.form.get("scale") or 1.0)
+    except Exception:
+        scale = 1.0
+    raw = request.form.get("json") or request.form.get("items") or ""
+    if raw:
+        try:
+            d = json.loads(raw)
+            items = d.get("items") or d.get("lines") or d if isinstance(d, (list, dict)) else None
+            if isinstance(items, dict):
+                items = items.get("items") or items.get("lines")
+        except Exception:
+            items = None
+    jf = request.files.get("json")
+    if jf and items is None:
+        try:
+            d = json.loads(jf.read().decode("utf-8", "ignore"))
+            items = d.get("items") or d.get("lines") or d if isinstance(d, (list, dict)) else None
+            if isinstance(items, dict):
+                items = items.get("items") or items.get("lines")
+        except Exception:
+            items = None
+    if f:
+        return f.read(), items, fontname, scale
+    return None, items, fontname, scale
+
+
+@app.route("/render", methods=["POST", "OPTIONS"])
+def render_photo():
+    if request.method == "OPTIONS":
+        return Response(status=204)
+    if not token_ok():
+        return jsonify({"error": "token galat hai"}), 403
+    img_bytes, items, fontname, scale = get_render_input()
+    if not img_bytes:
+        return jsonify({"error": "image nahi mili"}), 400
+    if not items or not isinstance(items, list):
+        return jsonify({"error": "items (JSON) nahi mila"}), 400
+    try:
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    except Exception as e:
+        return jsonify({"error": "image kharab hai: " + str(e)[:120]}), 400
+    w, h = im.size
+    m = max(w, h)
+    if m > 3000:
+        sc = 3000 / m
+        im = im.resize((max(1, round(w * sc)), max(1, round(h * sc))))
+    try:
+        im = render_items(im, items, fontname, scale)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=90)
+    except Exception as e:
+        return jsonify({"error": "render fail: " + str(e)[:160]}), 500
+    return Response(buf.getvalue(), content_type="image/jpeg")
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
